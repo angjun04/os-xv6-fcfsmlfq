@@ -12,6 +12,39 @@ struct proc proc[NPROC];
 
 struct proc *initproc;
 
+struct proc *q[3][NPROC];
+
+int head[3] = {0, 0, 0};
+int tail[3] = {0, 0, 0};
+
+static void
+enqueue(int lvl, struct proc *p)
+{
+  if((tail[lvl] + 1) % NPROC == head[lvl]) {\
+    panic("enqueue: queue is full");
+    return;
+  }
+  q[lvl][tail[lvl]] = p;
+  tail[lvl] = (tail[lvl] + 1) % NPROC;
+}
+
+static struct proc*
+dequeue(int lvl)
+{
+  struct proc *p;
+  while (head[lvl] != tail[lvl]) {
+    p = q[lvl][head[lvl]];
+    head[lvl] = (head[lvl] + 1) % NPROC;
+    if (p->state == RUNNABLE) {
+      return p;
+    }
+    // ZOMBIE나 SLEEPING이면 그냥 버리고 계속
+  }
+  return 0;
+}
+
+
+int schedmode = 0;
 int nextpid = 1;
 struct spinlock pid_lock;
 
@@ -124,6 +157,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->qlevel = -1;
+  p->qticks = -1;
+  p->priority = -1;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -441,11 +477,29 @@ wait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+
+static uint last_boost;
+
 void
 scheduler(void)
 {
+  //static uint last_boost = 0;
   struct proc *p;
   struct cpu *c = mycpu();
+
+  static int prev_mode = -1;
+  //static int transition_tick = 0;
+
+  if(schedmode == 1) {
+    for(int i = 0; i < 3; i++) {
+      for(int j = 0; j < NPROC; j++) {
+        q[i][j] = 0;
+      }
+    }
+    for(int i = 0; i < 3; i++){
+      head[i] = tail[i] = 0;
+    }
+  }
 
   c->proc = 0;
   for(;;){
@@ -453,24 +507,171 @@ scheduler(void)
     // turned off; enable them to avoid a deadlock if all
     // processes are waiting.
     intr_on();
-
+    if(prev_mode != schedmode) {
+      prev_mode = schedmode;
+      
+      // 모드가 변경되면 시스템 상태 출력
+      int runnable = 0, sleeping = 0, zombie = 0;
+      for(p = proc; p < &proc[NPROC]; p++) {
+        if(p->state == RUNNABLE) runnable++;
+        if(p->state == SLEEPING) sleeping++;
+        if(p->state == ZOMBIE) zombie++;
+      }
+    }
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
+    if(schedmode == 0) {
+      struct proc *chosen = 0;
+      int min_pid = 0x7fffffff;
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE && p->pid < min_pid) {
+          min_pid = p->pid;
+          chosen = p;
+        }
+        release(&p->lock);
+      }
+      if(chosen) {
+        acquire(&chosen->lock);
+        chosen->state = RUNNING;
+        c->proc = chosen;
+        swtch(&c->context, &chosen->context);
         c->proc = 0;
         found = 1;
+        release(&chosen->lock);
       }
+    } else if(schedmode == 1) {
+      struct proc *bp = 0;
+
+      // 우선순위 부스팅 - 50틱 유지
+      if(ticks - last_boost > 50) {
+        last_boost = ticks;
+        
+        // 레벨 1, 2 큐의 프로세스들만 레벨 0으로 이동
+        while((bp = dequeue(1)) != 0) {
+          bp->priority = 3;
+          bp->qlevel = 0;
+          bp->qticks = 0;
+          enqueue(0, bp);
+        }
+        while((bp = dequeue(2)) != 0) {
+          bp->priority = 3;
+          bp->qlevel = 0;
+          bp->qticks = 0;
+          enqueue(0, bp);
+        }
+        
+        // 레벨 0의 프로세스들은 dequeue/enqueue 하지 않고 직접 속성 재설정
+        int len = (tail[0] - head[0] + NPROC) % NPROC;
+        int idx = head[0];
+        for(int i = 0; i < len; i++) {
+          bp = q[0][idx];
+          if(bp) {  // NULL 체크 추가
+            bp->priority = 3;
+            bp->qticks = 0;
+          }
+          idx = (idx + 1) % NPROC;
+        }
+      }
+
+      uint start, used;
+      int lvl;
+
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE) {
+          if(p->qticks < 0) {
+            if(p->qlevel < 0) p->qlevel = 0;
+            if(p->priority < 0) p->priority = 3;
+            p->qticks = 0;
+            enqueue(p->qlevel, p);
+          }
+        }
+        release(&p->lock);
+      }
+      
+      if((p=dequeue(0)) != 0) {
+        lvl = 0;
+      }
+      else if((p=dequeue(1)) != 0) {
+        lvl = 1;
+      }
+      else {
+        p = 0;
+        struct proc *tmp = 0;
+        int len = (tail[2] - head[2] + NPROC) % NPROC;
+
+        for(int i = 0; i < len; i++) {
+          tmp = dequeue(2);
+          if(tmp) {
+            acquire(&tmp->lock);
+            if(!p || tmp->priority > p->priority) {
+              if(p) enqueue(2, p);
+              p = tmp;
+            }
+            else enqueue(2, tmp);
+            release(&tmp->lock);
+          }
+        }
+        if(p) lvl = 2;
+      }
+      
+      if(!p) continue;
+      
+      acquire(&p->lock);
+      p->state = RUNNING;
+      c->proc = p;
+      start = ticks;
+      swtch(&c->context, &p->context);
+      used = ticks - start;
+      c->proc = 0;
+      
+      // 사용 시간 누적
+      p->qticks += used;
+      
+      // 각 레벨에 맞는 타임 퀀텀 설정
+      int maxqt = (lvl==0 ? 1 : (lvl==1 ? 3 : 5));
+      
+      // 명세대로 타임 퀀텀 소진 시에만 레벨 이동
+      if(p->qticks >= maxqt) {
+        if(p->qlevel < 2) {
+          p->qlevel++;
+          p->qticks = 0;
+          p->priority = 3;
+        }
+        else if(p->priority > 0) {
+          // L2에서는 우선순위만 감소
+          p->priority -= 1;
+          p->qticks = 0;
+        }
+      }
+      
+      
+      if(p->state == RUNNABLE) {
+        // 타임 퀀텀 추적을 위해 qticks를 리셋하지 않음
+        enqueue(p->qlevel, p);
+      }
+      
       release(&p->lock);
+      found = 1;
+    }
+   else {
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE) {
+          // Switch to chosen process.  It is the process's job
+          // to release its lock and then reacquire it
+          // before jumping back to us.
+          p->state = RUNNING;
+          c->proc = p;
+          swtch(&c->context, &p->context);
+
+          // Process is done running for now.
+          // It should have changed its p->state before coming back.
+          c->proc = 0;
+          found = 1;
+        }
+        release(&p->lock);
+      }
     }
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
@@ -562,6 +763,7 @@ sleep(void *chan, struct spinlock *lk)
   // Go to sleep.
   p->chan = chan;
   p->state = SLEEPING;
+  p->qticks = -1;
 
   sched();
 
@@ -692,4 +894,120 @@ procdump(void)
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+int
+getlev(void)
+{
+  struct proc *p = myproc();
+  
+  if(schedmode == 0) {
+    return 99;  // FCFS 모드일 경우 99 반환
+  }
+  
+  acquire(&p->lock);
+  int lev = p->qlevel;
+  release(&p->lock);
+  
+  return lev;
+}
+
+int
+setpriority(int pid, int priority)
+{
+  struct proc *p;
+  
+  if(priority < 0 || priority > 3) {
+    return -2;  // 유효하지 않은 우선순위 값
+  }
+  
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->pid == pid) {
+      p->priority = priority;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  
+  return -1;  // 해당 PID 프로세스 없음
+}
+
+int
+mlfqmode(void)
+{
+  // 이미 MLFQ 모드인 경우 에러 반환
+  if(schedmode == 1) {
+    return -1;
+  }
+  
+  // 스케줄링 변경 시 락 획득
+  acquire(&pid_lock); // 또는 전용 락 생성
+  
+  // 모든 준비된 프로세스를 L0 큐에 배치
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == RUNNABLE) {
+      p->priority = 3;
+      p->qticks = 0;
+      p->qlevel = 0;
+    }
+    release(&p->lock);
+  }
+  
+  // 큐 초기화
+  for(int i = 0; i < 3; i++) {
+    head[i] = tail[i] = 0;
+  }
+  
+  // 모든 RUNNABLE 프로세스를 큐에 추가
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state == RUNNABLE) {
+      enqueue(0, p);
+    }
+    release(&p->lock);
+  }
+  
+  // 모드 변경
+  schedmode = 1;
+  last_boost = ticks; // 부스팅 타이머 초기화
+  
+  release(&pid_lock);
+  return 0;
+}
+
+// fcfsmode 함수 - 명세에 맞게 수정
+int
+fcfsmode(void)
+{
+  // 이미 FCFS 모드인 경우 에러 출력 및 -1 반환
+  if(schedmode == 0) return -1;
+  
+  // 모든 큐 비우기
+  for(int i = 0; i < 3; i++) {
+    while(dequeue(i) != 0) {
+      // 큐에서 모든 프로세스 제거
+    }
+    head[i] = tail[i] = 0;
+  }
+  
+  // 모든 프로세스의 MLFQ 관련 정보 초기화
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if(p->state != UNUSED) {
+      // 우선순위, 레벨, 타임 퀀텀을 -1로 초기화
+      p->priority = -1;
+      p->qlevel = -1;
+      p->qticks = -1;
+    }
+    release(&p->lock);
+  }
+  
+  // 모드 변경
+  schedmode = 0;
+  return 0;
 }

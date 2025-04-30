@@ -22,6 +22,11 @@ int getpid(void);
 char* sbrk(int);
 int sleep(int);
 int uptime(void);
+int getlev(void);
+int setpriority(int pid, int priority);
+int mlfqmode(void);
+int fcfsmode(void);
+void yield(void);
 
 // ulib.c
 int stat(const char*, struct stat*);
