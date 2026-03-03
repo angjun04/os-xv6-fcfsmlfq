@@ -1,6 +1,7 @@
 # xv6-riscv MLFQ Scheduler
 
 > 한양대학교 운영체제 Project 01 - FCFS & MLFQ 스케줄러 구현
+> 강수용 교수님의 강의(성준모 조교님)을 수강하며 학습한 내용을 정리하였습니다.
 
 ## 개요
 
